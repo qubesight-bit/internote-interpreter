@@ -25,3 +25,13 @@ describe("predict", () => {
     expect(detectLang("el paciente tiene dolor de cabeza")).toBe("es");
   });
 });
+
+import { rankCandidates } from "./predict";
+describe("contextual ranking", () => {
+  const top = (t: string) => rankCandidates(t, "en", "medical")[0]?.word;
+  it("the pa -> patient", () => expect(top("the pa")).toBe("patient"));
+  it("has been exp -> experiencing", () => expect(top("the patient has been exp")).toBe("experiencing"));
+  it("severe abd -> abdominal", () => expect(top("severe abd")).toBe("abdominal"));
+  it("severe abdominal pa -> pain", () => expect(top("severe abdominal pa")).toBe("pain"));
+  it("offers misspelling fix", () => expect(rankCandidates("severe abdomnal", "en", "medical")[0]).toEqual({ word: "abdominal", fix: true }));
+});

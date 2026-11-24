@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  buildContext, completionSuffix, currentPrefix, dictionarySuggestions, resolveLang, wordCount,
+  buildContext, completionSuffix, currentPrefix, mergeRemote, rankCandidates, resolveLang, wordCount,
   type Domain, type Lang,
 } from "@/lib/predict";
 import { fetchRemoteSuggestion } from "@/lib/openrouter";
@@ -51,20 +51,19 @@ export function NotepadEditor() {
   const prefix = currentPrefix(text, cursor);
   const stateKey = `${text}|${cursor}`;
   const dismissed = dismissedAt === stateKey;
-  const suggestions = useMemo(() => (dismissed ? [] : dictionarySuggestions(prefix, effLang, domain)), [prefix, effLang, domain, dismissed]);
+  const local = useMemo(() => (dismissed || cursor < 0 ? [] : rankCandidates(text.slice(0, cursor), effLang, domain)), [text, cursor, effLang, domain, dismissed]);
+  const remoteValid = !!remoteGhost && remoteGhost.text === text && remoteGhost.cursor === cursor && !dismissed;
+  const suggestions = remoteValid ? mergeRemote(local, remoteGhost!.value, prefix) : local;
   const sel = Math.min(selected, Math.max(0, suggestions.length - 1));
-
-  const remoteValid = remoteGhost && remoteGhost.text === text && remoteGhost.cursor === cursor && !dismissed;
-  const ghost = cursor < 0 ? "" : suggestions.length
-    ? completionSuffix(prefix, suggestions[sel] ?? "")
-    : remoteValid ? remoteGhost!.value : "";
+  const current = suggestions[sel];
+  const ghost = cursor < 0 || !current || current.fix ? "" : completionSuffix(prefix, current.word);
 
   useEffect(() => setSelected(0), [prefix]);
 
   // Remote prediction: debounce 350ms, abort stale, ignore if text/cursor changed.
   useEffect(() => {
     abortRef.current?.abort();
-    if (!remoteEnabled || !apiKey.trim() || !model.trim() || dismissed || suggestions.length || !text.trim()) {
+    if (!remoteEnabled || !apiKey.trim() || !model.trim() || dismissed || !prefix || cursor < 0) {
       setRemoteState("idle");
       return;
     }
@@ -84,10 +83,10 @@ export function NotepadEditor() {
         setRemoteState("error");
         setRemoteError((e as Error).message || "Request failed");
       }
-    }, 350);
+    }, 200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [text, cursor, remoteEnabled, apiKey, model, lang, domain, dismissed, suggestions.length]);
+  }, [text, cursor, remoteEnabled, apiKey, model, lang, domain, dismissed, prefix]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -97,15 +96,19 @@ export function NotepadEditor() {
   };
 
   const accept = useCallback(() => {
-    if (!ghost) return false;
-    const next = text.slice(0, cursor) + ghost + text.slice(cursor);
-    const pos = cursor + ghost.length;
+    if (!current || cursor < 0) return false;
+    const after = text.slice(cursor);
+    const space = /^\s/.test(after) ? "" : " ";
+    const start = cursor - prefix.length;
+    const word = current.fix ? current.word : prefix + completionSuffix(prefix, current.word);
+    const next = text.slice(0, start) + word + space + after;
+    const pos = start + word.length + 1;
     setText(next);
     setCursor(pos);
     setRemoteGhost(null);
     requestAnimationFrame(() => taRef.current?.setSelectionRange(pos, pos));
     return true;
-  }, [ghost, text, cursor]);
+  }, [current, prefix, text, cursor]);
 
   const clearNotes = () => {
     setText(""); setCursor(0); setRemoteGhost(null); abortRef.current?.abort();
@@ -114,7 +117,7 @@ export function NotepadEditor() {
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "x") { e.preventDefault(); clearNotes(); return; }
-    if (e.key === "Tab" && ghost) { e.preventDefault(); accept(); return; }
+    if (e.key === "Tab" && current) { e.preventDefault(); accept(); return; }
     if (e.key === "Escape" && (ghost || suggestions.length)) { e.preventDefault(); setDismissedAt(stateKey); abortRef.current?.abort(); return; }
     if (suggestions.length > 1 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       e.preventDefault();
@@ -156,7 +159,7 @@ export function NotepadEditor() {
       {helpOpen && (
         <section aria-label="Keyboard help" className="border-b bg-muted px-6 py-3 text-sm">
           <ul className="flex flex-wrap gap-x-6 gap-y-1">
-            {[["Tab", "Accept suggestion"], ["Esc", "Dismiss"], ["↑ / ↓", "Choose suggestion"], ["Ctrl+Shift+X", "Clear notes"]].map(([k, d]) => (
+            {[["Tab", "Accept word + space"], ["Esc", "Dismiss"], ["↑ / ↓", "Choose suggestion"], ["Ctrl+Shift+X", "Clear notes"]].map(([k, d]) => (
               <li key={k}><kbd className="rounded border bg-card px-1.5 py-0.5 font-mono text-xs">{k}</kbd> <span className="text-muted-foreground">{d}</span></li>
             ))}
           </ul>
@@ -221,14 +224,12 @@ export function NotepadEditor() {
         <div className="mt-3 flex min-h-9 flex-wrap items-center gap-2" aria-live="polite" id="sugg-status">
           {suggestions.length > 0 ? (
             <ul role="listbox" aria-label="Suggestions" className="flex flex-wrap gap-1.5">
-              {suggestions.map((s, i) => (
-                <li key={s} role="option" aria-selected={i === sel}>
-                  <button type="button" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); setSelected(i); }} className={`rounded-md border px-2.5 py-1 font-mono text-sm ${i === sel ? "border-primary bg-accent text-accent-foreground" : "bg-card text-muted-foreground"}`}>{s}</button>
+              {suggestions.map((c, i) => (
+                <li key={c.word} role="option" aria-selected={i === sel}>
+                  <button type="button" tabIndex={-1} onMouseDown={(e) => { e.preventDefault(); setSelected(i); }} className={`rounded-md border px-2.5 py-1 font-mono text-sm ${i === sel ? "border-primary bg-accent text-accent-foreground" : "bg-card text-muted-foreground"}`}>{c.fix ? `→ ${c.word}` : c.word}</button>
                 </li>
               ))}
             </ul>
-          ) : remoteValid ? (
-            <span className="text-sm text-muted-foreground">AI suggestion — review before accepting (Tab)</span>
           ) : null}
         </div>
       </main>
